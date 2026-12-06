@@ -1,0 +1,2274 @@
+From 53e4b27703f4df7e32146ebe184613a6a90b4c97 Mon Sep 17 00:00:00 2001
+From: Usama <usama@student.sust.edu>
+Date: Thu, 3 Dec 2026 23:45:34 +0600
+Subject: [PATCH 2/2] feat(day7): CR Panel - lab room booking (630/303/304)
+ with conflict detection & class discussion channels in Go by Usama
+ (2023331088)
+
+- labbooking: CR-of-own-batch / teacher RBAC, overlap check (409 + who booked it),
+  one batch cannot hold two labs at once, free-slot finder, race-safe insert
+  (mutex locally, pg_advisory_xact_lock in Postgres)
+- discussion: batch channels + CR Council, channel-level RBAC, rate-limited posting
+- migrations: 000005_day7_labs_discussion (lab_bookings, discussion_messages)
+- frontend: CRPanel.tsx, LabBooking.tsx, Discussion.tsx; lab & chat tabs in Teacher Panel
+---
+ backend/internal/db/db.go                     |   4 +
+ backend/internal/discussion/discussion.go     | 182 ++++++++++++
+ .../internal/discussion/discussion_test.go    |  76 +++++
+ backend/internal/discussion/handler.go        |  97 +++++++
+ backend/internal/discussion/store.go          | 176 ++++++++++++
+ backend/internal/labbooking/handler.go        | 106 +++++++
+ .../internal/labbooking/labbooking_test.go    | 128 +++++++++
+ backend/internal/labbooking/models.go         |  78 +++++
+ backend/internal/labbooking/service.go        | 271 ++++++++++++++++++
+ backend/internal/labbooking/store.go          | 232 +++++++++++++++
+ backend/internal/server/router.go             |  37 +++
+ .../000005_day7_labs_discussion.down.sql      |   2 +
+ .../000005_day7_labs_discussion.up.sql        |  34 +++
+ backend/migrations/embed.go                   |   5 +
+ frontend/src/app/page.tsx                     |   6 +-
+ frontend/src/components/CRPanel.tsx           |  30 ++
+ frontend/src/components/Discussion.tsx        | 153 ++++++++++
+ frontend/src/components/LabBooking.tsx        | 229 +++++++++++++++
+ frontend/src/components/TeacherPanel.tsx      |  10 +-
+ frontend/src/lib/crpanel.ts                   | 155 ++++++++++
+ 20 files changed, 2008 insertions(+), 3 deletions(-)
+ create mode 100644 backend/internal/discussion/discussion.go
+ create mode 100644 backend/internal/discussion/discussion_test.go
+ create mode 100644 backend/internal/discussion/handler.go
+ create mode 100644 backend/internal/discussion/store.go
+ create mode 100644 backend/internal/labbooking/handler.go
+ create mode 100644 backend/internal/labbooking/labbooking_test.go
+ create mode 100644 backend/internal/labbooking/models.go
+ create mode 100644 backend/internal/labbooking/service.go
+ create mode 100644 backend/internal/labbooking/store.go
+ create mode 100644 backend/migrations/000005_day7_labs_discussion.down.sql
+ create mode 100644 backend/migrations/000005_day7_labs_discussion.up.sql
+ create mode 100644 frontend/src/components/CRPanel.tsx
+ create mode 100644 frontend/src/components/Discussion.tsx
+ create mode 100644 frontend/src/components/LabBooking.tsx
+ create mode 100644 frontend/src/lib/crpanel.ts
+
+diff --git a/backend/internal/db/db.go b/backend/internal/db/db.go
+index f704528..cacd4b3 100644
+--- a/backend/internal/db/db.go
++++ b/backend/internal/db/db.go
+@@ -86,6 +86,10 @@ func (db *DB) EnsureSchema(ctx context.Context) error {
+ 	if _, err := db.Pool.Exec(ctx, migrations.Day7ClassroomSQL); err != nil {
+ 		return fmt.Errorf("applying day 7 classroom schema: %w", err)
+ 	}
++	// Day 7 (Usama): lab bookings + discussion channels.
++	if _, err := db.Pool.Exec(ctx, migrations.Day7LabsSQL); err != nil {
++		return fmt.Errorf("applying day 7 labs schema: %w", err)
++	}
+ 	return nil
+ }
+ 
+diff --git a/backend/internal/discussion/discussion.go b/backend/internal/discussion/discussion.go
+new file mode 100644
+index 0000000..d2115fe
+--- /dev/null
++++ b/backend/internal/discussion/discussion.go
+@@ -0,0 +1,182 @@
++// Package discussion - Authored by Usama (2023331088) - Day 7
++// Class discussion channels:
++//   - "batch-2023" ... one channel per batch: that batch's students + teachers
++//   - "cr-council"     CRs of every batch + teachers (CR management, lab clashes, class planning)
++package discussion
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"time"
++	"unicode"
++	"unicode/utf8"
++)
++
++const CRCouncil = "cr-council"
++
++var (
++	ErrNoChannel       = errors.New("channel not found")
++	ErrNoAccess        = errors.New("you are not a member of this channel")
++	ErrBadBody         = errors.New("message must be between 1 and 1000 characters")
++	ErrCannotDelete    = errors.New("you can only delete your own messages")
++	ErrMessageNotFound = errors.New("message not found")
++)
++
++type Channel struct {
++	ID          string `json:"id"`
++	Name        string `json:"name"`
++	Description string `json:"description"`
++}
++
++type Message struct {
++	ID         string    `json:"id"`
++	ChannelID  string    `json:"channel_id"`
++	Body       string    `json:"body"`
++	AuthorID   string    `json:"-"`
++	AuthorName string    `json:"author_name"`
++	AuthorRole string    `json:"author_role"`
++	AuthorReg  string    `json:"author_reg"`
++	IsCR       bool      `json:"is_cr"`
++	CreatedAt  time.Time `json:"created_at"`
++}
++
++type Caller struct {
++	UserID string
++	Role   string
++	RegNo  string
++	Name   string
++}
++
++type PostRequest struct {
++	Body string `json:"body"`
++}
++
++type Service struct {
++	store          Store
++	crs            map[string]bool
++	runningBatches []string
++}
++
++func NewService(store Store, crRegNos, runningBatches []string) *Service {
++	crs := map[string]bool{}
++	for _, r := range crRegNos {
++		crs[strings.TrimSpace(r)] = true
++	}
++	return &Service{store: store, crs: crs, runningBatches: runningBatches}
++}
++
++func isStaff(role string) bool { return role == "teacher" || role == "admin" }
++
++func batchOf(regNo string) string {
++	if len(regNo) >= 4 {
++		return regNo[:4]
++	}
++	return ""
++}
++
++func (s *Service) IsCR(c Caller) bool { return c.Role == "student" && s.crs[c.RegNo] }
++
++// ChannelsFor lists the channels this user may open. The same rule is used by
++// canAccess, so a student cannot read another batch's channel by typing its id.
++func (s *Service) ChannelsFor(c Caller) []Channel {
++	out := []Channel{}
++	for _, b := range s.runningBatches {
++		ch := Channel{ID: "batch-" + b, Name: "CSE " + b[2:] + " Class",
++			Description: "Students of CSE " + b[2:] + ", their CR and teachers"}
++		if s.canAccess(c, ch.ID) {
++			out = append(out, ch)
++		}
++	}
++	if s.canAccess(c, CRCouncil) {
++		out = append(out, Channel{ID: CRCouncil, Name: "CR Council",
++			Description: "Class Representatives of every batch + teachers: lab clashes, class planning"})
++	}
++	return out
++}
++
++func (s *Service) canAccess(c Caller, channelID string) bool {
++	if isStaff(c.Role) {
++		return true
++	}
++	if channelID == CRCouncil {
++		return s.IsCR(c)
++	}
++	return c.Role == "student" && channelID == "batch-"+batchOf(c.RegNo)
++}
++
++func (s *Service) exists(channelID string) bool {
++	if channelID == CRCouncil {
++		return true
++	}
++	for _, b := range s.runningBatches {
++		if channelID == "batch-"+b {
++			return true
++		}
++	}
++	return false
++}
++
++func (s *Service) check(c Caller, channelID string) error {
++	if !s.exists(channelID) {
++		return ErrNoChannel
++	}
++	if !s.canAccess(c, channelID) {
++		return ErrNoAccess
++	}
++	return nil
++}
++
++// Messages returns the latest 100 messages of a channel, oldest first (chat order).
++func (s *Service) Messages(ctx context.Context, c Caller, channelID string) ([]Message, error) {
++	if err := s.check(c, channelID); err != nil {
++		return nil, err
++	}
++	list, err := s.store.Latest(ctx, channelID, 100)
++	if list == nil {
++		list = []Message{}
++	}
++	return list, err
++}
++
++func (s *Service) Post(ctx context.Context, c Caller, channelID string, req PostRequest) (*Message, error) {
++	if err := s.check(c, channelID); err != nil {
++		return nil, err
++	}
++	body := cleanText(req.Body)
++	if n := utf8.RuneCountInString(body); n < 1 || n > 1000 {
++		return nil, ErrBadBody
++	}
++	m := &Message{ChannelID: channelID, Body: body, AuthorID: c.UserID, AuthorName: c.Name,
++		AuthorRole: c.Role, AuthorReg: c.RegNo, IsCR: s.IsCR(c)}
++	if err := s.store.Create(ctx, m); err != nil {
++		return nil, err
++	}
++	return m, nil
++}
++
++// Delete: your own message, or any message if you are a teacher (moderation).
++func (s *Service) Delete(ctx context.Context, c Caller, id string) error {
++	m, err := s.store.Find(ctx, id)
++	if err != nil {
++		return err
++	}
++	if !isStaff(c.Role) && m.AuthorID != c.UserID {
++		return ErrCannotDelete
++	}
++	return s.store.Delete(ctx, id)
++}
++
++// cleanText removes invisible control characters but keeps new lines.
++func cleanText(s string) string {
++	s = strings.Map(func(r rune) rune {
++		if r == '\n' {
++			return r
++		}
++		if unicode.IsControl(r) {
++			return -1
++		}
++		return r
++	}, s)
++	return strings.TrimSpace(s)
++}
+diff --git a/backend/internal/discussion/discussion_test.go b/backend/internal/discussion/discussion_test.go
+new file mode 100644
+index 0000000..f50590d
+--- /dev/null
++++ b/backend/internal/discussion/discussion_test.go
+@@ -0,0 +1,76 @@
++// Package discussion - Authored by Usama (2023331088) - Day 7
++package discussion
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++)
++
++var (
++	cr23      = Caller{UserID: "u1", Role: "student", RegNo: "2023331020", Name: "Afif"}
++	usama     = Caller{UserID: "u2", Role: "student", RegNo: "2023331088", Name: "Usama"}
++	student22 = Caller{UserID: "u3", Role: "student", RegNo: "2022331033", Name: "Rafiq"}
++	teacher   = Caller{UserID: "t1", Role: "teacher", Name: "Dr. Rahman"}
++)
++
++func newTestService() *Service {
++	return NewService(NewMemoryStore(""), []string{"2023331020"}, []string{"2021", "2022", "2023", "2024", "2025"})
++}
++
++func ids(chs []Channel) string {
++	var out []string
++	for _, c := range chs {
++		out = append(out, c.ID)
++	}
++	return strings.Join(out, ",")
++}
++
++func TestChannelMembership(t *testing.T) {
++	s := newTestService()
++	if got := ids(s.ChannelsFor(usama)); got != "batch-2023" {
++		t.Fatalf("normal student sees only own batch, got %s", got)
++	}
++	if got := ids(s.ChannelsFor(cr23)); got != "batch-2023,cr-council" {
++		t.Fatalf("CR sees own batch + CR Council, got %s", got)
++	}
++	if got := len(s.ChannelsFor(teacher)); got != 6 {
++		t.Fatalf("teacher sees all 5 batches + CR Council, got %d", got)
++	}
++}
++
++func TestCannotReadOtherBatchOrCouncil(t *testing.T) {
++	s := newTestService()
++	ctx := context.Background()
++	if _, err := s.Messages(ctx, student22, "batch-2023"); !errors.Is(err, ErrNoAccess) {
++		t.Fatalf("batch 22 student must not read batch 23, got %v", err)
++	}
++	if _, err := s.Post(ctx, usama, CRCouncil, PostRequest{Body: "hi"}); !errors.Is(err, ErrNoAccess) {
++		t.Fatalf("non-CR must not post in CR Council, got %v", err)
++	}
++	if _, err := s.Messages(ctx, teacher, "batch-1999"); !errors.Is(err, ErrNoChannel) {
++		t.Fatalf("unknown channel must be 404, got %v", err)
++	}
++}
++
++func TestPostValidateAndDelete(t *testing.T) {
++	s := newTestService()
++	ctx := context.Background()
++	if _, err := s.Post(ctx, usama, "batch-2023", PostRequest{Body: "   \x00 "}); !errors.Is(err, ErrBadBody) {
++		t.Fatalf("empty message must be rejected, got %v", err)
++	}
++	if _, err := s.Post(ctx, usama, "batch-2023", PostRequest{Body: strings.Repeat("a", 1001)}); !errors.Is(err, ErrBadBody) {
++		t.Fatalf("too long message must be rejected, got %v", err)
++	}
++	m, err := s.Post(ctx, cr23, "batch-2023", PostRequest{Body: "Lab 630 booked for Sunday 10-12"})
++	if err != nil || !m.IsCR {
++		t.Fatalf("CR message should be marked is_cr: %+v %v", m, err)
++	}
++	if err := s.Delete(ctx, usama, m.ID); !errors.Is(err, ErrCannotDelete) {
++		t.Fatalf("student must not delete someone else's message, got %v", err)
++	}
++	if err := s.Delete(ctx, teacher, m.ID); err != nil {
++		t.Fatalf("teacher can moderate: %v", err)
++	}
++}
+diff --git a/backend/internal/discussion/handler.go b/backend/internal/discussion/handler.go
+new file mode 100644
+index 0000000..6edbbc1
+--- /dev/null
++++ b/backend/internal/discussion/handler.go
+@@ -0,0 +1,97 @@
++// Package discussion - Authored by Usama (2023331088) - Day 7
++// HTTP handlers for the class discussion channels.
++package discussion
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log"
++	"net/http"
++
++	"sust-cse-portal/internal/utils"
++
++	"github.com/go-chi/chi/v5"
++)
++
++type Handler struct {
++	service      *Service
++	nameResolver func(ctx context.Context, userID string) string
++}
++
++func NewHandler(service *Service, nameResolver func(ctx context.Context, userID string) string) *Handler {
++	return &Handler{service: service, nameResolver: nameResolver}
++}
++
++func (h *Handler) callerFromToken(r *http.Request) Caller {
++	c := Caller{}
++	c.UserID, _ = r.Context().Value("user_id").(string)
++	c.Role, _ = r.Context().Value("role").(string)
++	c.RegNo, _ = r.Context().Value("reg_no").(string)
++	if h.nameResolver != nil {
++		c.Name = h.nameResolver(r.Context(), c.UserID)
++	}
++	if c.Name == "" {
++		c.Name = "SUST CSE"
++	}
++	return c
++}
++
++func writeErr(w http.ResponseWriter, err error, what string) {
++	switch {
++	case errors.Is(err, ErrNoChannel), errors.Is(err, ErrMessageNotFound):
++		utils.Error(w, http.StatusNotFound, err.Error(), nil)
++	case errors.Is(err, ErrNoAccess), errors.Is(err, ErrCannotDelete):
++		utils.Error(w, http.StatusForbidden, err.Error(), nil)
++	case errors.Is(err, ErrBadBody):
++		utils.Error(w, http.StatusUnprocessableEntity, err.Error(), nil)
++	default:
++		log.Printf("discussion %s error: %v", what, err)
++		utils.Error(w, http.StatusInternalServerError, "Could not "+what, nil)
++	}
++}
++
++// GET /api/v1/discussion/channels
++func (h *Handler) Channels(w http.ResponseWriter, r *http.Request) {
++	c := h.callerFromToken(r)
++	utils.Success(w, http.StatusOK, "Your channels", map[string]interface{}{
++		"channels": h.service.ChannelsFor(c),
++		"is_cr":    h.service.IsCR(c),
++	})
++}
++
++// GET /api/v1/discussion/channels/{channel}/messages
++func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
++	list, err := h.service.Messages(r.Context(), h.callerFromToken(r), chi.URLParam(r, "channel"))
++	if err != nil {
++		writeErr(w, err, "load messages")
++		return
++	}
++	utils.Success(w, http.StatusOK, "Messages", list)
++}
++
++// POST /api/v1/discussion/channels/{channel}/messages (rate limited)
++func (h *Handler) Post(w http.ResponseWriter, r *http.Request) {
++	var req PostRequest
++	dec := json.NewDecoder(r.Body)
++	dec.DisallowUnknownFields()
++	if err := dec.Decode(&req); err != nil {
++		utils.Error(w, http.StatusBadRequest, "Invalid request body", nil)
++		return
++	}
++	m, err := h.service.Post(r.Context(), h.callerFromToken(r), chi.URLParam(r, "channel"), req)
++	if err != nil {
++		writeErr(w, err, "send message")
++		return
++	}
++	utils.Success(w, http.StatusCreated, "Message sent", m)
++}
++
++// DELETE /api/v1/discussion/messages/{id}
++func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
++	if err := h.service.Delete(r.Context(), h.callerFromToken(r), chi.URLParam(r, "id")); err != nil {
++		writeErr(w, err, "delete message")
++		return
++	}
++	utils.Success(w, http.StatusOK, "Message deleted", nil)
++}
+diff --git a/backend/internal/discussion/store.go b/backend/internal/discussion/store.go
+new file mode 100644
+index 0000000..e2748db
+--- /dev/null
++++ b/backend/internal/discussion/store.go
+@@ -0,0 +1,176 @@
++// Package discussion - Authored by Usama (2023331088) - Day 7
++package discussion
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"sort"
++	"sync"
++	"time"
++
++	"sust-cse-portal/internal/db"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++)
++
++type Store interface {
++	Create(ctx context.Context, m *Message) error
++	Latest(ctx context.Context, channelID string, limit int) ([]Message, error) // oldest first
++	Find(ctx context.Context, id string) (*Message, error)
++	Delete(ctx context.Context, id string) error
++}
++
++// ─── MemoryStore (local) ─────────────────────────────────────────────────────
++
++type MemoryStore struct {
++	mu       sync.Mutex
++	filePath string
++	messages map[string]diskMessage
++}
++
++type diskMessage struct {
++	Message
++	AuthorID string `json:"author_id"`
++}
++
++func NewMemoryStore(filePath string) *MemoryStore {
++	m := &MemoryStore{filePath: filePath, messages: map[string]diskMessage{}}
++	if filePath != "" {
++		if raw, err := os.ReadFile(filePath); err == nil {
++			_ = json.Unmarshal(raw, &m.messages)
++		}
++	}
++	return m
++}
++
++func (m *MemoryStore) saveLocked() {
++	if m.filePath == "" {
++		return
++	}
++	if raw, err := json.MarshalIndent(m.messages, "", "  "); err == nil {
++		_ = os.MkdirAll(filepath.Dir(m.filePath), 0o755)
++		_ = os.WriteFile(m.filePath, raw, 0o600)
++	}
++}
++
++func (m *MemoryStore) Create(_ context.Context, msg *Message) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	msg.ID = uuid.NewString()
++	msg.CreatedAt = time.Now()
++	m.messages[msg.ID] = diskMessage{Message: *msg, AuthorID: msg.AuthorID}
++	m.saveLocked()
++	return nil
++}
++
++func (m *MemoryStore) Latest(_ context.Context, channelID string, limit int) ([]Message, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	var out []Message
++	for _, d := range m.messages {
++		if d.ChannelID == channelID {
++			msg := d.Message
++			msg.AuthorID = d.AuthorID
++			out = append(out, msg)
++		}
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
++	if len(out) > limit {
++		out = out[len(out)-limit:]
++	}
++	return out, nil
++}
++
++func (m *MemoryStore) Find(_ context.Context, id string) (*Message, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	d, ok := m.messages[id]
++	if !ok {
++		return nil, ErrMessageNotFound
++	}
++	msg := d.Message
++	msg.AuthorID = d.AuthorID
++	return &msg, nil
++}
++
++func (m *MemoryStore) Delete(_ context.Context, id string) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if _, ok := m.messages[id]; !ok {
++		return ErrMessageNotFound
++	}
++	delete(m.messages, id)
++	m.saveLocked()
++	return nil
++}
++
++// ─── PostgresStore (production) ──────────────────────────────────────────────
++
++type PostgresStore struct {
++	db *db.DB
++}
++
++func NewPostgresStore(database *db.DB) *PostgresStore {
++	return &PostgresStore{db: database}
++}
++
++const msgColumns = `id::text, channel_id, body, COALESCE(author_id::text, ''), author_name, author_role, author_reg, is_cr, created_at`
++
++func scanMessage(row pgx.Row) (*Message, error) {
++	var m Message
++	err := row.Scan(&m.ID, &m.ChannelID, &m.Body, &m.AuthorID, &m.AuthorName, &m.AuthorRole, &m.AuthorReg, &m.IsCR, &m.CreatedAt)
++	if errors.Is(err, pgx.ErrNoRows) {
++		return nil, ErrMessageNotFound
++	}
++	return &m, err
++}
++
++func (s *PostgresStore) Create(ctx context.Context, m *Message) error {
++	return s.db.Pool.QueryRow(ctx, `
++		INSERT INTO discussion_messages (channel_id, body, author_id, author_name, author_role, author_reg, is_cr)
++		VALUES ($1, $2, NULLIF($3, '')::uuid, $4, $5, $6, $7)
++		RETURNING id::text, created_at`,
++		m.ChannelID, m.Body, m.AuthorID, m.AuthorName, m.AuthorRole, m.AuthorReg, m.IsCR,
++	).Scan(&m.ID, &m.CreatedAt)
++}
++
++// Latest: newest `limit` messages, then reversed so the chat reads top to bottom.
++func (s *PostgresStore) Latest(ctx context.Context, channelID string, limit int) ([]Message, error) {
++	rows, err := s.db.Pool.Query(ctx, `SELECT `+msgColumns+` FROM discussion_messages
++		WHERE channel_id = $1 ORDER BY created_at DESC LIMIT $2`, channelID, limit)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var out []Message
++	for rows.Next() {
++		m, err := scanMessage(rows)
++		if err != nil {
++			return nil, err
++		}
++		out = append([]Message{*m}, out...)
++	}
++	return out, rows.Err()
++}
++
++func (s *PostgresStore) Find(ctx context.Context, id string) (*Message, error) {
++	if _, err := uuid.Parse(id); err != nil {
++		return nil, ErrMessageNotFound
++	}
++	return scanMessage(s.db.Pool.QueryRow(ctx, `SELECT `+msgColumns+` FROM discussion_messages WHERE id = $1`, id))
++}
++
++func (s *PostgresStore) Delete(ctx context.Context, id string) error {
++	tag, err := s.db.Pool.Exec(ctx, `DELETE FROM discussion_messages WHERE id = $1`, id)
++	if err != nil {
++		return err
++	}
++	if tag.RowsAffected() == 0 {
++		return ErrMessageNotFound
++	}
++	return nil
++}
+diff --git a/backend/internal/labbooking/handler.go b/backend/internal/labbooking/handler.go
+new file mode 100644
+index 0000000..16786c3
+--- /dev/null
++++ b/backend/internal/labbooking/handler.go
+@@ -0,0 +1,106 @@
++// Package labbooking - Authored by Usama (2023331088) - Day 7
++// HTTP handlers for the lab booking REST endpoints.
++package labbooking
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log"
++	"net/http"
++
++	"sust-cse-portal/internal/utils"
++
++	"github.com/go-chi/chi/v5"
++)
++
++type Handler struct {
++	service      *Service
++	nameResolver func(ctx context.Context, userID string) string
++}
++
++func NewHandler(service *Service, nameResolver func(ctx context.Context, userID string) string) *Handler {
++	return &Handler{service: service, nameResolver: nameResolver}
++}
++
++// callerFromToken: identity only from the verified JWT (AuthMiddleware), never from the body.
++func (h *Handler) callerFromToken(r *http.Request) Caller {
++	c := Caller{}
++	c.UserID, _ = r.Context().Value("user_id").(string)
++	c.Role, _ = r.Context().Value("role").(string)
++	c.RegNo, _ = r.Context().Value("reg_no").(string)
++	if h.nameResolver != nil {
++		c.Name = h.nameResolver(r.Context(), c.UserID)
++	}
++	if c.Name == "" {
++		c.Name = "SUST CSE"
++	}
++	return c
++}
++
++// GET /api/v1/labs?date=YYYY-MM-DD — bookings + free slots of all labs on that day.
++func (h *Handler) Day(w http.ResponseWriter, r *http.Request) {
++	day, err := h.service.Day(r.Context(), r.URL.Query().Get("date"))
++	if errors.Is(err, ErrBadDate) {
++		utils.Error(w, http.StatusUnprocessableEntity, err.Error(), nil)
++		return
++	}
++	if err != nil {
++		log.Printf("lab day error: %v", err)
++		utils.Error(w, http.StatusInternalServerError, "Could not load the lab schedule", nil)
++		return
++	}
++	utils.Success(w, http.StatusOK, "Lab schedule", day)
++}
++
++// GET /api/v1/labs/permissions — can this user book, and for which batch?
++func (h *Handler) Permissions(w http.ResponseWriter, r *http.Request) {
++	utils.Success(w, http.StatusOK, "Lab booking permissions", h.service.PermissionsFor(h.callerFromToken(r)))
++}
++
++// POST /api/v1/labs/bookings (CR / teacher, rate limited)
++func (h *Handler) Book(w http.ResponseWriter, r *http.Request) {
++	var req BookRequest
++	dec := json.NewDecoder(r.Body)
++	dec.DisallowUnknownFields() // e.g. {"booked_by_name":"Head of Dept"} is rejected
++	if err := dec.Decode(&req); err != nil {
++		utils.Error(w, http.StatusBadRequest, "Invalid request body", nil)
++		return
++	}
++
++	b, err := h.service.Book(r.Context(), h.callerFromToken(r), req)
++	var conflict *ConflictError
++	switch {
++	case err == nil:
++		utils.Success(w, http.StatusCreated, "Lab booked", b)
++	case errors.As(err, &conflict):
++		// 409 Conflict + the booking that is in the way
++		utils.Error(w, http.StatusConflict, conflict.Reason, conflict.With)
++	case errors.Is(err, ErrForbidden):
++		utils.Error(w, http.StatusForbidden, err.Error(), nil)
++	case errors.Is(err, ErrUnknownLab), errors.Is(err, ErrBadDate), errors.Is(err, ErrPastDate),
++		errors.Is(err, ErrTooFar), errors.Is(err, ErrBadTime), errors.Is(err, ErrOutsideHours),
++		errors.Is(err, ErrBadDuration), errors.Is(err, ErrStartPassed), errors.Is(err, ErrBadPurpose),
++		errors.Is(err, ErrBadCourse), errors.Is(err, ErrBadBatch):
++		utils.Error(w, http.StatusUnprocessableEntity, err.Error(), nil)
++	default:
++		log.Printf("lab booking error: %v", err)
++		utils.Error(w, http.StatusInternalServerError, "Could not book the lab", nil)
++	}
++}
++
++// DELETE /api/v1/labs/bookings/{id}
++func (h *Handler) Cancel(w http.ResponseWriter, r *http.Request) {
++	err := h.service.Cancel(r.Context(), h.callerFromToken(r), chi.URLParam(r, "id"))
++	switch {
++	case err == nil:
++		utils.Success(w, http.StatusOK, "Booking cancelled", nil)
++	case errors.Is(err, ErrNotFound):
++		utils.Error(w, http.StatusNotFound, err.Error(), nil)
++	case errors.Is(err, ErrCannotCancel):
++		utils.Error(w, http.StatusForbidden, err.Error(), nil)
++	default:
++		log.Printf("lab cancel error: %v", err)
++		utils.Error(w, http.StatusInternalServerError, "Could not cancel the booking", nil)
++	}
++}
+diff --git a/backend/internal/labbooking/labbooking_test.go b/backend/internal/labbooking/labbooking_test.go
+new file mode 100644
+index 0000000..8217ea7
+--- /dev/null
++++ b/backend/internal/labbooking/labbooking_test.go
+@@ -0,0 +1,128 @@
++// Package labbooking - Authored by Usama (2023331088) - Day 7
++package labbooking
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"time"
++)
++
++var (
++	cr23    = Caller{UserID: "u1", Role: "student", RegNo: "2023331020", Name: "Afif (CR 23)"}
++	cr22    = Caller{UserID: "u2", Role: "student", RegNo: "2022331020", Name: "Sadia (CR 22)"}
++	student = Caller{UserID: "u3", Role: "student", RegNo: "2023331088", Name: "Usama"}
++	teacher = Caller{UserID: "t1", Role: "teacher", Name: "Dr. Rahman"}
++)
++
++func newTestService() *Service {
++	s := NewService(NewMemoryStore(""), []string{"2023331020", "2022331020"}, []string{"2021", "2022", "2023", "2024", "2025"})
++	s.now = func() time.Time { return time.Date(2026, 12, 3, 10, 15, 0, 0, dhaka) }
++	return s
++}
++
++func req(lab, start, end string) BookRequest {
++	return BookRequest{LabID: lab, Date: "2026-12-06", Start: start, End: end, Purpose: "DSA lab", CourseCode: "CSE 2258"}
++}
++
++func TestOnlyCRsAndTeachersCanBook(t *testing.T) {
++	s := newTestService()
++	if _, err := s.Book(context.Background(), student, req("lab-630", "10:00", "12:00")); !errors.Is(err, ErrForbidden) {
++		t.Fatalf("normal student must not book, got %v", err)
++	}
++	b, err := s.Book(context.Background(), cr23, BookRequest{LabID: "lab-630", Date: "2026-12-06", Start: "10:00", End: "12:00", Purpose: "DSA lab", Batch: "2021"})
++	if err != nil || b.Batch != "2023" {
++		t.Fatalf("a CR always books for their own batch (got %v, %v)", b, err)
++	}
++}
++
++func TestOverlapIsRejectedBackToBackIsFine(t *testing.T) {
++	s := newTestService()
++	ctx := context.Background()
++	if _, err := s.Book(ctx, cr23, req("lab-630", "10:00", "12:00")); err != nil {
++		t.Fatal(err)
++	}
++	var conflict *ConflictError
++	if _, err := s.Book(ctx, cr22, req("lab-630", "11:00", "13:00")); !errors.As(err, &conflict) || conflict.With.Batch != "2023" {
++		t.Fatalf("overlap in Lab 630 must be a conflict, got %v", err)
++	}
++	if _, err := s.Book(ctx, cr22, req("lab-630", "12:00", "13:00")); err != nil {
++		t.Fatalf("back-to-back booking should be allowed: %v", err)
++	}
++	if _, err := s.Book(ctx, cr22, req("lab-303", "10:00", "11:00")); err != nil {
++		t.Fatalf("another lab at the same time should be allowed: %v", err)
++	}
++	// CSE 23 already sits in Lab 630 at 10-12, so it can't also take Lab 304 at 11.
++	if _, err := s.Book(ctx, cr23, req("lab-304", "11:00", "11:30")); !errors.As(err, &conflict) {
++		t.Fatalf("one batch in two labs at once must be rejected, got %v", err)
++	}
++}
++
++func TestValidation(t *testing.T) {
++	s := newTestService()
++	ctx := context.Background()
++	cases := []struct {
++		r    BookRequest
++		want error
++	}{
++		{BookRequest{LabID: "lab-999", Date: "2026-12-06", Start: "10:00", End: "11:00", Purpose: "x lab"}, ErrUnknownLab},
++		{BookRequest{LabID: "lab-630", Date: "2026-12-02", Start: "10:00", End: "11:00", Purpose: "x lab"}, ErrPastDate},
++		{BookRequest{LabID: "lab-630", Date: "2027-02-01", Start: "10:00", End: "11:00", Purpose: "x lab"}, ErrTooFar},
++		{BookRequest{LabID: "lab-630", Date: "2026-12-06", Start: "10:10", End: "11:00", Purpose: "x lab"}, ErrBadTime},
++		{BookRequest{LabID: "lab-630", Date: "2026-12-06", Start: "07:00", End: "09:00", Purpose: "x lab"}, ErrOutsideHours},
++		{BookRequest{LabID: "lab-630", Date: "2026-12-06", Start: "09:00", End: "13:00", Purpose: "x lab"}, ErrBadDuration},
++		{BookRequest{LabID: "lab-630", Date: "2026-12-06", Start: "11:00", End: "10:00", Purpose: "x lab"}, ErrBadDuration},
++		{BookRequest{LabID: "lab-630", Date: "2026-12-03", Start: "10:00", End: "11:00", Purpose: "x lab"}, ErrStartPassed},
++		{BookRequest{LabID: "lab-630", Date: "2026-12-06", Start: "10:00", End: "11:00", Purpose: "x"}, ErrBadPurpose},
++	}
++	for _, c := range cases {
++		if _, err := s.Book(ctx, cr23, c.r); !errors.Is(err, c.want) {
++			t.Errorf("%+v: expected %v, got %v", c.r, c.want, err)
++		}
++	}
++	if _, err := s.Book(ctx, teacher, req("lab-630", "14:00", "15:00")); !errors.Is(err, ErrBadBatch) {
++		t.Errorf("teacher must choose a valid batch, got %v", err)
++	}
++}
++
++// 20 CRs press "Book" for the same slot at the same time: exactly one must win.
++func TestNoDoubleBookingUnderRace(t *testing.T) {
++	s := newTestService()
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	wins := 0
++	for i := 0; i < 20; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if _, err := s.Book(context.Background(), teacher, BookRequest{LabID: "lab-304", Date: "2026-12-07",
++				Start: "09:00", End: "10:00", Purpose: "race test", Batch: "2024"}); err == nil {
++				mu.Lock()
++				wins++
++				mu.Unlock()
++			}
++		}()
++	}
++	wg.Wait()
++	if wins != 1 {
++		t.Fatalf("expected exactly 1 successful booking, got %d", wins)
++	}
++}
++
++func TestCancelAndFreeSlots(t *testing.T) {
++	s := newTestService()
++	ctx := context.Background()
++	b, _ := s.Book(ctx, cr23, req("lab-630", "10:00", "12:00"))
++	day, _ := s.Day(ctx, "2026-12-06")
++	free := day.Free["lab-630"]
++	if len(free) != 2 || free[0] != (Slot{"08:00", "10:00"}) || free[1] != (Slot{"12:00", "18:00"}) {
++		t.Fatalf("free slots wrong: %+v", free)
++	}
++	if err := s.Cancel(ctx, cr22, b.ID); !errors.Is(err, ErrCannotCancel) {
++		t.Fatalf("another CR must not cancel it, got %v", err)
++	}
++	if err := s.Cancel(ctx, teacher, b.ID); err != nil {
++		t.Fatalf("teacher can cancel any booking: %v", err)
++	}
++}
+diff --git a/backend/internal/labbooking/models.go b/backend/internal/labbooking/models.go
+new file mode 100644
+index 0000000..ab5c837
+--- /dev/null
++++ b/backend/internal/labbooking/models.go
+@@ -0,0 +1,78 @@
++// Package labbooking - Authored by Usama (2023331088) - Day 7
++// CR Panel: Class Representatives (and teachers) book the department labs
++// (Lab 630, Lab 303, Lab 304). Two bookings of the same lab can never overlap.
++package labbooking
++
++import "time"
++
++type Lab struct {
++	ID   string `json:"id"`
++	Name string `json:"name"`
++}
++
++// Labs are the bookable lab rooms of the department.
++var Labs = []Lab{
++	{ID: "lab-630", Name: "Lab 630"},
++	{ID: "lab-303", Name: "Lab 303"},
++	{ID: "lab-304", Name: "Lab 304"},
++}
++
++// Opening hours of the labs, in minutes after midnight (08:00 - 18:00).
++const (
++	OpenMinute   = 8 * 60
++	CloseMinute  = 18 * 60
++	MaxMinutes   = 3 * 60 // one booking can be at most 3 hours
++	MaxDaysAhead = 30
++)
++
++type Booking struct {
++	ID           string    `json:"id"`
++	LabID        string    `json:"lab_id"`
++	Date         string    `json:"date"`  // YYYY-MM-DD
++	Start        string    `json:"start"` // HH:MM
++	End          string    `json:"end"`   // HH:MM
++	Batch        string    `json:"batch"`
++	CourseCode   string    `json:"course_code"`
++	Purpose      string    `json:"purpose"`
++	BookedByID   string    `json:"-"` // never sent to the browser
++	BookedByName string    `json:"booked_by_name"`
++	BookedByReg  string    `json:"booked_by_reg"`
++	BookedByRole string    `json:"booked_by_role"`
++	CreatedAt    time.Time `json:"created_at"`
++}
++
++// Caller comes from the verified JWT (user_id, role, reg_no) + the name from the DB.
++type Caller struct {
++	UserID string
++	Role   string
++	RegNo  string
++	Name   string
++}
++
++type BookRequest struct {
++	LabID      string `json:"lab_id"`
++	Date       string `json:"date"`
++	Start      string `json:"start"`
++	End        string `json:"end"`
++	CourseCode string `json:"course_code"`
++	Purpose    string `json:"purpose"`
++	Batch      string `json:"batch"` // only teachers choose this; a CR always books for their own batch
++}
++
++type Permissions struct {
++	CanBook        bool     `json:"can_book"`
++	IsCR           bool     `json:"is_cr"`
++	AllowedBatches []string `json:"allowed_batches"`
++}
++
++type Slot struct {
++	Start string `json:"start"`
++	End   string `json:"end"`
++}
++
++type DaySchedule struct {
++	Date     string            `json:"date"`
++	Labs     []Lab             `json:"labs"`
++	Bookings []Booking         `json:"bookings"`
++	Free     map[string][]Slot `json:"free"` // lab id -> free time slots
++}
+diff --git a/backend/internal/labbooking/service.go b/backend/internal/labbooking/service.go
+new file mode 100644
+index 0000000..a77bc43
+--- /dev/null
++++ b/backend/internal/labbooking/service.go
+@@ -0,0 +1,271 @@
++// Package labbooking - Authored by Usama (2023331088) - Day 7
++package labbooking
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++	"unicode"
++	"unicode/utf8"
++)
++
++var (
++	ErrForbidden    = errors.New("only Class Representatives and teachers can book a lab")
++	ErrUnknownLab   = errors.New("lab must be Lab 630, Lab 303 or Lab 304")
++	ErrBadDate      = errors.New("date must look like 2026-12-03")
++	ErrPastDate     = errors.New("you cannot book a lab for a past date")
++	ErrTooFar       = errors.New("labs can be booked at most 30 days ahead")
++	ErrBadTime      = errors.New("time must be on the hour or half hour, e.g. 09:00 or 14:30")
++	ErrOutsideHours = errors.New("labs are open from 08:00 to 18:00")
++	ErrBadDuration  = errors.New("a booking must be between 30 minutes and 3 hours, and end after it starts")
++	ErrStartPassed  = errors.New("that start time has already passed today")
++	ErrBadPurpose   = errors.New("purpose must be between 3 and 100 characters")
++	ErrBadCourse    = errors.New("course code must be at most 30 characters")
++	ErrBadBatch     = errors.New("batch must be one of the running batches")
++	ErrCannotCancel = errors.New("you can only cancel bookings you made")
++)
++
++// ConflictError is returned when the slot is already taken. It carries the
++// booking that is in the way, so the CR can see who booked it and pick another time.
++type ConflictError struct {
++	With   Booking
++	Reason string
++}
++
++func (e *ConflictError) Error() string { return e.Reason }
++
++var dhaka = time.FixedZone("BDT", 6*60*60) // Bangladesh time, no tz database needed
++
++type Service struct {
++	store          Store
++	crs            map[string]bool
++	runningBatches []string
++	now            func() time.Time
++}
++
++func NewService(store Store, crRegNos, runningBatches []string) *Service {
++	crs := map[string]bool{}
++	for _, r := range crRegNos {
++		crs[strings.TrimSpace(r)] = true
++	}
++	return &Service{store: store, crs: crs, runningBatches: runningBatches, now: time.Now}
++}
++
++func isStaff(role string) bool { return role == "teacher" || role == "admin" }
++
++func batchOf(regNo string) string {
++	if len(regNo) >= 4 {
++		return regNo[:4]
++	}
++	return ""
++}
++
++// PermissionsFor - the RBAC rule of lab booking in one place:
++//   - teacher / admin      -> may book for any running batch
++//   - CR (CR_REG_NOS)      -> may book only for their own batch
++//   - every other student  -> can only VIEW the lab schedule
++func (s *Service) PermissionsFor(c Caller) Permissions {
++	switch {
++	case isStaff(c.Role):
++		return Permissions{CanBook: true, AllowedBatches: s.runningBatches}
++	case c.Role == "student" && s.crs[c.RegNo]:
++		return Permissions{CanBook: true, IsCR: true, AllowedBatches: []string{batchOf(c.RegNo)}}
++	default:
++		return Permissions{AllowedBatches: []string{}}
++	}
++}
++
++// toMinutes turns "09:30" into 570. Only :00 and :30 are allowed (half-hour slots).
++func toMinutes(hhmm string) (int, error) {
++	t, err := time.Parse("15:04", hhmm)
++	if err != nil || len(hhmm) != 5 || (t.Minute() != 0 && t.Minute() != 30) {
++		return 0, ErrBadTime
++	}
++	return t.Hour()*60 + t.Minute(), nil
++}
++
++func fromMinutes(m int) string { return fmt.Sprintf("%02d:%02d", m/60, m%60) }
++
++// overlaps: two time ranges [a1,a2) and [b1,b2) overlap if each starts before the other ends.
++// 10:00-12:00 and 12:00-13:00 do NOT overlap (back-to-back is fine).
++func overlaps(a1, a2, b1, b2 int) bool { return a1 < b2 && b1 < a2 }
++
++func labName(id string) string {
++	for _, l := range Labs {
++		if l.ID == id {
++			return l.Name
++		}
++	}
++	return ""
++}
++
++func (s *Service) parseDate(date string) (time.Time, time.Time, error) {
++	d, err := time.ParseInLocation("2006-01-02", date, dhaka)
++	if err != nil {
++		return d, d, ErrBadDate
++	}
++	now := s.now().In(dhaka)
++	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, dhaka)
++	return d, today, nil
++}
++
++// Book validates the request, then saves it only if the slot is free.
++func (s *Service) Book(ctx context.Context, c Caller, req BookRequest) (*Booking, error) {
++	perms := s.PermissionsFor(c)
++	if !perms.CanBook {
++		return nil, ErrForbidden
++	}
++	if labName(req.LabID) == "" {
++		return nil, ErrUnknownLab
++	}
++	day, today, err := s.parseDate(req.Date)
++	if err != nil {
++		return nil, err
++	}
++	if day.Before(today) {
++		return nil, ErrPastDate
++	}
++	if day.Sub(today) > MaxDaysAhead*24*time.Hour {
++		return nil, ErrTooFar
++	}
++	start, err := toMinutes(req.Start)
++	if err != nil {
++		return nil, err
++	}
++	end, err := toMinutes(req.End)
++	if err != nil {
++		return nil, err
++	}
++	if start < OpenMinute || end > CloseMinute {
++		return nil, ErrOutsideHours
++	}
++	if end <= start || end-start > MaxMinutes {
++		return nil, ErrBadDuration
++	}
++	if day.Equal(today) {
++		now := s.now().In(dhaka)
++		if start <= now.Hour()*60+now.Minute() {
++			return nil, ErrStartPassed
++		}
++	}
++	purpose := cleanText(req.Purpose)
++	if n := utf8.RuneCountInString(purpose); n < 3 || n > 100 {
++		return nil, ErrBadPurpose
++	}
++	course := cleanText(req.CourseCode)
++	if utf8.RuneCountInString(course) > 30 {
++		return nil, ErrBadCourse
++	}
++
++	// A CR always books for the batch in their JWT; only teachers may choose.
++	batch := perms.AllowedBatches[0]
++	if isStaff(c.Role) {
++		batch = strings.TrimSpace(req.Batch)
++		if !contains(s.runningBatches, batch) {
++			return nil, ErrBadBatch
++		}
++	}
++
++	b := &Booking{LabID: req.LabID, Date: req.Date, Start: req.Start, End: req.End, Batch: batch,
++		CourseCode: course, Purpose: purpose, BookedByID: c.UserID, BookedByName: c.Name,
++		BookedByReg: c.RegNo, BookedByRole: c.Role}
++
++	check := func(sameDay []Booking) error {
++		for _, other := range sameDay {
++			oStart, _ := toMinutes(other.Start)
++			oEnd, _ := toMinutes(other.End)
++			if !overlaps(start, end, oStart, oEnd) {
++				continue
++			}
++			if other.LabID == b.LabID {
++				return &ConflictError{With: other, Reason: fmt.Sprintf("%s is already booked %s-%s by %s (CSE %s). Please pick another time or another lab.",
++					labName(other.LabID), other.Start, other.End, other.BookedByName, other.Batch[2:])}
++			}
++			if other.Batch == b.Batch {
++				return &ConflictError{With: other, Reason: fmt.Sprintf("CSE %s already has %s booked %s-%s. One batch cannot be in two labs at once.",
++					other.Batch[2:], labName(other.LabID), other.Start, other.End)}
++			}
++		}
++		return nil
++	}
++	if err := s.store.CreateChecked(ctx, b, check); err != nil {
++		return nil, err
++	}
++	return b, nil
++}
++
++// Cancel: CRs can cancel their own bookings; teachers/admins can cancel any.
++func (s *Service) Cancel(ctx context.Context, c Caller, id string) error {
++	b, err := s.store.FindByID(ctx, id)
++	if err != nil {
++		return err
++	}
++	if !isStaff(c.Role) && b.BookedByID != c.UserID {
++		return ErrCannotCancel
++	}
++	return s.store.Delete(ctx, id)
++}
++
++// Day returns every booking of one date (all logged-in users can see the lab
++// schedule) and the free slots of each lab.
++func (s *Service) Day(ctx context.Context, date string) (*DaySchedule, error) {
++	if _, _, err := s.parseDate(date); err != nil {
++		return nil, err
++	}
++	list, err := s.store.ListByDate(ctx, date)
++	if err != nil {
++		return nil, err
++	}
++	if list == nil {
++		list = []Booking{}
++	}
++	out := &DaySchedule{Date: date, Labs: Labs, Bookings: list, Free: map[string][]Slot{}}
++	for _, l := range Labs {
++		out.Free[l.ID] = freeSlots(l.ID, list)
++	}
++	return out, nil
++}
++
++// freeSlots walks the day from 08:00 to 18:00 and collects the gaps between bookings.
++func freeSlots(labID string, bookings []Booking) []Slot {
++	slots := []Slot{}
++	cursor := OpenMinute
++	for _, b := range bookings { // already sorted by lab, then start time
++		if b.LabID != labID {
++			continue
++		}
++		st, _ := toMinutes(b.Start)
++		en, _ := toMinutes(b.End)
++		if st > cursor {
++			slots = append(slots, Slot{fromMinutes(cursor), fromMinutes(st)})
++		}
++		if en > cursor {
++			cursor = en
++		}
++	}
++	if cursor < CloseMinute {
++		slots = append(slots, Slot{fromMinutes(cursor), fromMinutes(CloseMinute)})
++	}
++	return slots
++}
++
++func cleanText(s string) string {
++	s = strings.Map(func(r rune) rune {
++		if unicode.IsControl(r) {
++			return -1
++		}
++		return r
++	}, s)
++	return strings.TrimSpace(s)
++}
++
++func contains(list []string, v string) bool {
++	for _, item := range list {
++		if item == v {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/backend/internal/labbooking/store.go b/backend/internal/labbooking/store.go
+new file mode 100644
+index 0000000..85a081f
+--- /dev/null
++++ b/backend/internal/labbooking/store.go
+@@ -0,0 +1,232 @@
++// Package labbooking - Authored by Usama (2023331088) - Day 7
++package labbooking
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"sort"
++	"sync"
++	"time"
++
++	"sust-cse-portal/internal/db"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++)
++
++var ErrNotFound = errors.New("booking not found")
++
++// CheckFunc gets every booking of that day and returns an error if the new
++// booking clashes. The store calls it INSIDE its lock / transaction, so two CRs
++// pressing "Book" at the same moment can never both get the same slot.
++type CheckFunc func(sameDay []Booking) error
++
++type Store interface {
++	CreateChecked(ctx context.Context, b *Booking, check CheckFunc) error
++	ListByDate(ctx context.Context, date string) ([]Booking, error)
++	FindByID(ctx context.Context, id string) (*Booking, error)
++	Delete(ctx context.Context, id string) error
++}
++
++func sortBookings(list []Booking) {
++	sort.Slice(list, func(i, j int) bool {
++		if list[i].LabID != list[j].LabID {
++			return list[i].LabID < list[j].LabID
++		}
++		return list[i].Start < list[j].Start
++	})
++}
++
++// ─── MemoryStore (local) ─────────────────────────────────────────────────────
++
++type MemoryStore struct {
++	mu       sync.Mutex
++	filePath string
++	bookings map[string]diskBooking
++}
++
++// diskBooking keeps BookedByID, which Booking hides from JSON responses.
++type diskBooking struct {
++	Booking
++	BookedByID string `json:"booked_by_id"`
++}
++
++func NewMemoryStore(filePath string) *MemoryStore {
++	m := &MemoryStore{filePath: filePath, bookings: map[string]diskBooking{}}
++	if filePath != "" {
++		if raw, err := os.ReadFile(filePath); err == nil {
++			_ = json.Unmarshal(raw, &m.bookings)
++		}
++	}
++	return m
++}
++
++func (m *MemoryStore) saveLocked() {
++	if m.filePath == "" {
++		return
++	}
++	if raw, err := json.MarshalIndent(m.bookings, "", "  "); err == nil {
++		_ = os.MkdirAll(filepath.Dir(m.filePath), 0o755)
++		_ = os.WriteFile(m.filePath, raw, 0o600)
++	}
++}
++
++func (m *MemoryStore) dayLocked(date string) []Booking {
++	var out []Booking
++	for _, d := range m.bookings {
++		if d.Date == date {
++			b := d.Booking
++			b.BookedByID = d.BookedByID
++			out = append(out, b)
++		}
++	}
++	sortBookings(out)
++	return out
++}
++
++func (m *MemoryStore) CreateChecked(_ context.Context, b *Booking, check CheckFunc) error {
++	m.mu.Lock() // check + insert happen under ONE lock
++	defer m.mu.Unlock()
++	if err := check(m.dayLocked(b.Date)); err != nil {
++		return err
++	}
++	b.ID = uuid.NewString()
++	b.CreatedAt = time.Now()
++	m.bookings[b.ID] = diskBooking{Booking: *b, BookedByID: b.BookedByID}
++	m.saveLocked()
++	return nil
++}
++
++func (m *MemoryStore) ListByDate(_ context.Context, date string) ([]Booking, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.dayLocked(date), nil
++}
++
++func (m *MemoryStore) FindByID(_ context.Context, id string) (*Booking, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	d, ok := m.bookings[id]
++	if !ok {
++		return nil, ErrNotFound
++	}
++	b := d.Booking
++	b.BookedByID = d.BookedByID
++	return &b, nil
++}
++
++func (m *MemoryStore) Delete(_ context.Context, id string) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if _, ok := m.bookings[id]; !ok {
++		return ErrNotFound
++	}
++	delete(m.bookings, id)
++	m.saveLocked()
++	return nil
++}
++
++// ─── PostgresStore (production) ──────────────────────────────────────────────
++// Table lab_bookings (migrations/000005_day7_labs_discussion.up.sql).
++
++type PostgresStore struct {
++	db *db.DB
++}
++
++func NewPostgresStore(database *db.DB) *PostgresStore {
++	return &PostgresStore{db: database}
++}
++
++const bookingColumns = `id::text, lab_id, to_char(booking_date, 'YYYY-MM-DD'), start_time, end_time, batch,
++	course_code, purpose, COALESCE(booked_by::text, ''), booked_by_name, booked_by_reg, booked_by_role, created_at`
++
++func scanBooking(row pgx.Row) (*Booking, error) {
++	var b Booking
++	err := row.Scan(&b.ID, &b.LabID, &b.Date, &b.Start, &b.End, &b.Batch, &b.CourseCode, &b.Purpose,
++		&b.BookedByID, &b.BookedByName, &b.BookedByReg, &b.BookedByRole, &b.CreatedAt)
++	if errors.Is(err, pgx.ErrNoRows) {
++		return nil, ErrNotFound
++	}
++	return &b, err
++}
++
++func listRows(rows pgx.Rows) ([]Booking, error) {
++	defer rows.Close()
++	var out []Booking
++	for rows.Next() {
++		b, err := scanBooking(rows)
++		if err != nil {
++			return nil, err
++		}
++		out = append(out, *b)
++	}
++	return out, rows.Err()
++}
++
++// CreateChecked: pg_advisory_xact_lock makes every booking for the SAME DATE
++// wait in a queue, so the "is it free?" check and the INSERT cannot be
++// interleaved by another request (no race condition / double booking).
++func (s *PostgresStore) CreateChecked(ctx context.Context, b *Booking, check CheckFunc) error {
++	tx, err := s.db.Pool.Begin(ctx)
++	if err != nil {
++		return err
++	}
++	defer tx.Rollback(ctx)
++
++	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('lab-booking:' || $1))`, b.Date); err != nil {
++		return err
++	}
++	rows, err := tx.Query(ctx, `SELECT `+bookingColumns+` FROM lab_bookings WHERE booking_date = $1`, b.Date)
++	if err != nil {
++		return err
++	}
++	sameDay, err := listRows(rows)
++	if err != nil {
++		return err
++	}
++	if err := check(sameDay); err != nil {
++		return err
++	}
++	err = tx.QueryRow(ctx, `
++		INSERT INTO lab_bookings (lab_id, booking_date, start_time, end_time, batch, course_code, purpose,
++		                          booked_by, booked_by_name, booked_by_reg, booked_by_role)
++		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, '')::uuid, $9, $10, $11)
++		RETURNING id::text, created_at`,
++		b.LabID, b.Date, b.Start, b.End, b.Batch, b.CourseCode, b.Purpose,
++		b.BookedByID, b.BookedByName, b.BookedByReg, b.BookedByRole,
++	).Scan(&b.ID, &b.CreatedAt)
++	if err != nil {
++		return err
++	}
++	return tx.Commit(ctx)
++}
++
++func (s *PostgresStore) ListByDate(ctx context.Context, date string) ([]Booking, error) {
++	rows, err := s.db.Pool.Query(ctx, `SELECT `+bookingColumns+` FROM lab_bookings
++		WHERE booking_date = $1 ORDER BY lab_id, start_time`, date)
++	if err != nil {
++		return nil, err
++	}
++	return listRows(rows)
++}
++
++func (s *PostgresStore) FindByID(ctx context.Context, id string) (*Booking, error) {
++	if _, err := uuid.Parse(id); err != nil {
++		return nil, ErrNotFound
++	}
++	return scanBooking(s.db.Pool.QueryRow(ctx, `SELECT `+bookingColumns+` FROM lab_bookings WHERE id = $1`, id))
++}
++
++func (s *PostgresStore) Delete(ctx context.Context, id string) error {
++	tag, err := s.db.Pool.Exec(ctx, `DELETE FROM lab_bookings WHERE id = $1`, id)
++	if err != nil {
++		return err
++	}
++	if tag.RowsAffected() == 0 {
++		return ErrNotFound
++	}
++	return nil
++}
+diff --git a/backend/internal/server/router.go b/backend/internal/server/router.go
+index c97b033..58fab1e 100644
+--- a/backend/internal/server/router.go
++++ b/backend/internal/server/router.go
+@@ -15,6 +15,8 @@ import (
+ 	"sust-cse-portal/internal/config"
+ 	"sust-cse-portal/internal/course"
+ 	"sust-cse-portal/internal/db"
++	"sust-cse-portal/internal/discussion"
++	"sust-cse-portal/internal/labbooking"
+ 	customMiddleware "sust-cse-portal/internal/middleware"
+ 	"sust-cse-portal/internal/notice"
+ 	"sust-cse-portal/internal/reset"
+@@ -136,6 +138,19 @@ func NewRouter(cfg *config.Config, database *db.DB) http.Handler {
+ 	}
+ 	resetHandler := reset.NewHandler(reset.NewService(authStore, otpStore, mailer, cfg.JWTSecret, devOTP))
+ 
++	// Day 7 (Usama): CR Panel - lab booking (Lab 630/303/304) + class discussion channels.
++	var labStore labbooking.Store
++	var chatStore discussion.Store
++	if database != nil {
++		labStore = labbooking.NewPostgresStore(database)
++		chatStore = discussion.NewPostgresStore(database)
++	} else {
++		labStore = labbooking.NewMemoryStore(filepath.Join(dataDir, "lab_bookings.json"))
++		chatStore = discussion.NewMemoryStore(filepath.Join(dataDir, "discussion.json"))
++	}
++	labHandler := labbooking.NewHandler(labbooking.NewService(labStore, cfg.CRRegNos, auth.RunningBatches), studentName)
++	chatHandler := discussion.NewHandler(discussion.NewService(chatStore, cfg.CRRegNos, auth.RunningBatches), studentName)
++
+ 	// Token-bucket rate limiters written from scratch in Go (middleware/ratelimit.go)
+ 	authRateLimiter := customMiddleware.NewIPRateLimiter(cfg.RateLimitAuthPerMin, 5)
+ 	apiRateLimiter := customMiddleware.NewIPRateLimiter(cfg.RateLimitAPIPerMin, 60)
+@@ -143,6 +158,9 @@ func NewRouter(cfg *config.Config, database *db.DB) http.Handler {
+ 	noticePostLimiter := customMiddleware.NewIPRateLimiter(10, 3)
+ 	// Day 7: teacher writes (attendance, pushes) limited to 20 per minute per IP (burst 5).
+ 	teacherWriteLimiter := customMiddleware.NewIPRateLimiter(20, 5)
++	// Day 7 (Usama): lab bookings 10/min (burst 3), chat messages 20/min (burst 5) per IP.
++	labBookLimiter := customMiddleware.NewIPRateLimiter(10, 3)
++	chatPostLimiter := customMiddleware.NewIPRateLimiter(20, 5)
+ 
+ 	r := chi.NewRouter()
+ 	r.Use(chiMiddleware.RequestID)
+@@ -231,6 +249,25 @@ func NewRouter(cfg *config.Config, database *db.DB) http.Handler {
+ 			})
+ 		})
+ 
++		// Day 7 (Usama): CR Panel. Everyone logged in can VIEW the lab schedule;
++		// who may book (CR of own batch / teacher) is decided in labbooking.PermissionsFor.
++		api.Route("/labs", func(lr chi.Router) {
++			lr.Use(requireJWT)
++			lr.Get("/", labHandler.Day)
++			lr.Get("/permissions", labHandler.Permissions)
++			lr.With(customMiddleware.RateLimitMiddleware(labBookLimiter)).Post("/bookings", labHandler.Book)
++			lr.Delete("/bookings/{id}", labHandler.Cancel)
++		})
++
++		// Day 7 (Usama): class discussion. Channel membership is checked in discussion.Service.
++		api.Route("/discussion", func(dr chi.Router) {
++			dr.Use(requireJWT)
++			dr.Get("/channels", chatHandler.Channels)
++			dr.Get("/channels/{channel}/messages", chatHandler.Messages)
++			dr.With(customMiddleware.RateLimitMiddleware(chatPostLimiter)).Post("/channels/{channel}/messages", chatHandler.Post)
++			dr.Delete("/messages/{id}", chatHandler.Delete)
++		})
++
+ 		api.Route("/auth", func(authRouter chi.Router) {
+ 			authRouter.Get("/google/config", authHandler.GoogleConfig)
+ 
+diff --git a/backend/migrations/000005_day7_labs_discussion.down.sql b/backend/migrations/000005_day7_labs_discussion.down.sql
+new file mode 100644
+index 0000000..ecae418
+--- /dev/null
++++ b/backend/migrations/000005_day7_labs_discussion.down.sql
+@@ -0,0 +1,2 @@
++DROP TABLE IF EXISTS discussion_messages;
++DROP TABLE IF EXISTS lab_bookings;
+diff --git a/backend/migrations/000005_day7_labs_discussion.up.sql b/backend/migrations/000005_day7_labs_discussion.up.sql
+new file mode 100644
+index 0000000..f8a6281
+--- /dev/null
++++ b/backend/migrations/000005_day7_labs_discussion.up.sql
+@@ -0,0 +1,34 @@
++-- Migration: 000005_day7_labs_discussion.up.sql
++-- Day 7 (Usama): CR Panel - lab room booking + class discussion channels.
++-- Idempotent (IF NOT EXISTS), so db.EnsureSchema can run it on every start.
++
++CREATE TABLE IF NOT EXISTS lab_bookings (
++    id             UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
++    lab_id         VARCHAR(20)  NOT NULL CHECK (lab_id IN ('lab-630', 'lab-303', 'lab-304')),
++    booking_date   DATE         NOT NULL,
++    start_time     VARCHAR(5)   NOT NULL,  -- "HH:MM", e.g. 09:30
++    end_time       VARCHAR(5)   NOT NULL,
++    batch          VARCHAR(10)  NOT NULL,
++    course_code    VARCHAR(30)  NOT NULL DEFAULT '',
++    purpose        VARCHAR(100) NOT NULL,
++    booked_by      UUID REFERENCES users(id) ON DELETE SET NULL,
++    booked_by_name VARCHAR(150) NOT NULL DEFAULT '',
++    booked_by_reg  VARCHAR(20)  NOT NULL DEFAULT '',
++    booked_by_role VARCHAR(20)  NOT NULL DEFAULT '',
++    created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
++    CHECK (start_time < end_time)
++);
++CREATE INDEX IF NOT EXISTS idx_lab_bookings_date ON lab_bookings(booking_date, lab_id);
++
++CREATE TABLE IF NOT EXISTS discussion_messages (
++    id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
++    channel_id  VARCHAR(30)  NOT NULL,
++    body        VARCHAR(1000) NOT NULL,
++    author_id   UUID REFERENCES users(id) ON DELETE SET NULL,
++    author_name VARCHAR(150) NOT NULL DEFAULT '',
++    author_role VARCHAR(20)  NOT NULL DEFAULT '',
++    author_reg  VARCHAR(20)  NOT NULL DEFAULT '',
++    is_cr       BOOLEAN      NOT NULL DEFAULT FALSE,
++    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
++);
++CREATE INDEX IF NOT EXISTS idx_discussion_channel_created ON discussion_messages(channel_id, created_at DESC);
+diff --git a/backend/migrations/embed.go b/backend/migrations/embed.go
+index 2e98357..8cc1592 100644
+--- a/backend/migrations/embed.go
++++ b/backend/migrations/embed.go
+@@ -14,3 +14,8 @@ var Day6SQL string
+ //
+ //go:embed 000004_day7_classroom.up.sql
+ var Day7ClassroomSQL string
++
++// Day7LabsSQL (Usama): lab_bookings + discussion_messages tables. Idempotent.
++//
++//go:embed 000005_day7_labs_discussion.up.sql
++var Day7LabsSQL string
+diff --git a/frontend/src/app/page.tsx b/frontend/src/app/page.tsx
+index 75706ec..966262c 100644
+--- a/frontend/src/app/page.tsx
++++ b/frontend/src/app/page.tsx
+@@ -27,11 +27,12 @@ import TeacherPanel from "@/components/TeacherPanel"; // Day 7 (Afif)
+ import StudentClassroom from "@/components/StudentClassroom"; // Day 7 (Afif)
+ import AccountSettings from "@/components/AccountSettings"; // Day 6 (Usama)
+ import ForgotPassword from "@/components/ForgotPassword"; // Day 6 (Usama)
++import CRPanel from "@/components/CRPanel"; // Day 7 (Usama)
+ 
+ // ─── TYPES ─────────────────────────────────────────────────────────────────────
+ 
+ type View = "landing" | "login" | "signup" | "semester-select" | "dashboard" | "teacher";
+-type DashTab = "schedule" | "courses" | "transcript" | "profile" | "notices" | "classroom" | "settings";
++type DashTab = "schedule" | "courses" | "transcript" | "profile" | "notices" | "classroom" | "settings" | "crpanel";
+ 
+ interface User {
+   id: string;
+@@ -1788,6 +1789,7 @@ function Dashboard({
+     { id: "transcript", label: "Academic Records", icon: <IconChart /> },
+     { id: "classroom", label: "My Class & Attendance", icon: <span style={{ fontSize: 15 }}>✅</span> },
+     { id: "notices", label: "Notice Board", icon: <span style={{ fontSize: 15 }}>📢</span> },
++    { id: "crpanel", label: "CR Panel · Labs & Chat", icon: <span style={{ fontSize: 15 }}>🧪</span> },
+     { id: "profile", label: "Student Profile", icon: <IconUser /> },
+     { id: "settings", label: "Account & Security", icon: <span style={{ fontSize: 15 }}>🛡️</span> },
+   ];
+@@ -2875,6 +2877,8 @@ function Dashboard({
+ 
+           {tab === "classroom" && <StudentClassroom batchLabel={user.batchLabel} />}
+ 
++          {tab === "crpanel" && <CRPanel userName={user.name} />}
++
+           {tab === "settings" && (
+             <AccountSettings
+               email={user.email}
+diff --git a/frontend/src/components/CRPanel.tsx b/frontend/src/components/CRPanel.tsx
+new file mode 100644
+index 0000000..b254e0a
+--- /dev/null
++++ b/frontend/src/components/CRPanel.tsx
+@@ -0,0 +1,30 @@
++"use client";
++// SUST CSE Portal - CR Panel (Usama - Day 7)
++// Lab room booking + class discussion in one place. A CR can book labs for
++// their batch and talk in the CR Council; other students can view the lab
++// schedule and chat in their batch channel.
++
++import React, { useState } from "react";
++import LabBooking from "@/components/LabBooking";
++import Discussion from "@/components/Discussion";
++
++export default function CRPanel({ userName }: { userName: string }) {
++  const [view, setView] = useState<"labs" | "chat">("labs");
++  const tabBtn = (id: "labs" | "chat", text: string) => (
++    <button onClick={() => setView(id)} style={{
++      padding: "8px 16px", borderRadius: 10, fontWeight: 800, fontSize: 13, cursor: "pointer",
++      background: view === id ? "#1a5fb4" : "#ffffff", color: view === id ? "#ffffff" : "#334155",
++      border: `1.5px solid ${view === id ? "#1a5fb4" : "#cbd5e1"}`,
++    }}>{text}</button>
++  );
++
++  return (
++    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
++      <div style={{ display: "flex", gap: 8 }}>
++        {tabBtn("labs", "🧪 Lab Booking")}
++        {tabBtn("chat", "💬 Class Discussion")}
++      </div>
++      {view === "labs" ? <LabBooking userName={userName} /> : <Discussion userName={userName} />}
++    </div>
++  );
++}
+diff --git a/frontend/src/components/Discussion.tsx b/frontend/src/components/Discussion.tsx
+new file mode 100644
+index 0000000..faa07e4
+--- /dev/null
++++ b/frontend/src/components/Discussion.tsx
+@@ -0,0 +1,153 @@
++"use client";
++// SUST CSE Portal - Class Discussion (Usama - Day 7)
++// Each batch has its own channel (students + CR + teachers). The "CR Council"
++// channel is only for CRs and teachers. Membership is checked in Go
++// (internal/discussion), so typing another channel id in the URL gives 403.
++
++import React, { useCallback, useEffect, useRef, useState } from "react";
++import { Channel, ChatMessage, deleteMessage, fetchChannels, fetchMessages, sendMessage } from "@/lib/crpanel";
++
++const card: React.CSSProperties = {
++  background: "#ffffff", border: "1.5px solid #e2e8f0", borderRadius: 14, padding: 18,
++  boxShadow: "0 1px 3px rgba(15,23,42,0.05)",
++};
++
++function timeLabel(iso: string) {
++  return new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
++}
++
++export default function Discussion({ userName, isTeacher = false }: { userName: string; isTeacher?: boolean }) {
++  const [channels, setChannels] = useState<Channel[]>([]);
++  const [channel, setChannel] = useState("");
++  const [messages, setMessages] = useState<ChatMessage[]>([]);
++  const [text, setText] = useState("");
++  const [error, setError] = useState("");
++  const [sending, setSending] = useState(false);
++  const bottomRef = useRef<HTMLDivElement>(null);
++
++  useEffect(() => {
++    let active = true;
++    fetchChannels()
++      .then(r => {
++        if (!active) return;
++        setChannels(r.channels);
++        setChannel(c => c || r.channels[0]?.id || "");
++      })
++      .catch(err => active && setError(err instanceof Error ? err.message : "Could not load channels"));
++    return () => {
++      active = false;
++    };
++  }, []);
++
++  const load = useCallback((isActive: () => boolean = () => true) => {
++    if (!channel) return Promise.resolve();
++    return fetchMessages(channel)
++      .then(list => isActive() && setMessages(list))
++      .catch(err => isActive() && setError(err instanceof Error ? err.message : "Could not load messages"));
++  }, [channel]);
++
++  // Load now, then refresh every 8 seconds while this tab is open.
++  useEffect(() => {
++    let active = true;
++    void load(() => active);
++    const timer = setInterval(() => void load(() => active), 8000);
++    return () => {
++      active = false;
++      clearInterval(timer);
++    };
++  }, [load]);
++
++  useEffect(() => {
++    bottomRef.current?.scrollIntoView({ block: "nearest" });
++  }, [messages.length]);
++
++  const send = async (e: React.FormEvent) => {
++    e.preventDefault();
++    if (!text.trim()) return;
++    setSending(true);
++    setError("");
++    try {
++      await sendMessage(channel, text);
++      setText("");
++      await load();
++    } catch (err) {
++      setError(err instanceof Error ? err.message : "Could not send");
++    } finally {
++      setSending(false);
++    }
++  };
++
++  const remove = async (id: string) => {
++    try {
++      await deleteMessage(id);
++      await load();
++    } catch (err) {
++      setError(err instanceof Error ? err.message : "Could not delete");
++    }
++  };
++
++  const current = channels.find(c => c.id === channel);
++
++  return (
++    <div style={{ display: "grid", gridTemplateColumns: "220px 1fr", gap: 16, minHeight: 480 }}>
++      <div style={card}>
++        <div style={{ fontSize: 12, fontWeight: 800, color: "#475569", marginBottom: 8 }}>CHANNELS</div>
++        {channels.map(c => (
++          <button key={c.id} onClick={() => setChannel(c.id)} style={{
++            display: "block", width: "100%", textAlign: "left", padding: "8px 10px", marginBottom: 4, borderRadius: 9,
++            cursor: "pointer", fontWeight: 700, fontSize: 13,
++            background: c.id === channel ? "#eff6ff" : "transparent",
++            border: `1.5px solid ${c.id === channel ? "#93c5fd" : "transparent"}`,
++            color: c.id === channel ? "#1a5fb4" : "#334155",
++          }}>
++            {c.id === "cr-council" ? "🛡️" : "#"} {c.name}
++          </button>
++        ))}
++      </div>
++
++      <div style={{ ...card, display: "flex", flexDirection: "column" }}>
++        <div style={{ borderBottom: "1px solid #e2e8f0", paddingBottom: 10, marginBottom: 10 }}>
++          <b style={{ fontSize: 16, color: "#0f172a" }}>{current?.name ?? "Discussion"}</b>
++          <div style={{ fontSize: 12, color: "#64748b" }}>{current?.description}</div>
++        </div>
++
++        <div style={{ flex: 1, overflowY: "auto", maxHeight: 420, display: "flex", flexDirection: "column", gap: 8 }}>
++          {messages.length === 0 && <div style={{ color: "#64748b", fontSize: 14 }}>No messages yet. Start the discussion!</div>}
++          {messages.map(m => {
++            const mine = m.author_name === userName;
++            return (
++              <div key={m.id} style={{
++                alignSelf: mine ? "flex-end" : "flex-start", maxWidth: "75%", padding: "8px 12px", borderRadius: 12,
++                background: mine ? "#eff6ff" : m.author_role === "teacher" ? "#f5f3ff" : "#f8fafc",
++                border: `1px solid ${mine ? "#bfdbfe" : m.author_role === "teacher" ? "#ddd6fe" : "#e2e8f0"}`,
++              }}>
++                <div style={{ fontSize: 12, fontWeight: 800, color: "#334155", display: "flex", gap: 6, alignItems: "center" }}>
++                  {m.author_name}
++                  {m.author_role === "teacher" && <span style={{ color: "#6d28d9" }}>Teacher</span>}
++                  {m.is_cr && <span style={{ color: "#1a5fb4" }}>CR</span>}
++                  <span style={{ fontWeight: 600, color: "#94a3b8" }}>{timeLabel(m.created_at)}</span>
++                  {(mine || isTeacher) && (
++                    <button onClick={() => remove(m.id)} title="Delete" style={{
++                      background: "none", border: "none", color: "#b91c1c", cursor: "pointer", fontSize: 12, padding: 0,
++                    }}>✕</button>
++                  )}
++                </div>
++                <div style={{ fontSize: 14, color: "#0f172a", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{m.body}</div>
++              </div>
++            );
++          })}
++          <div ref={bottomRef} />
++        </div>
++
++        {error && <div style={{ color: "#b91c1c", fontWeight: 700, fontSize: 13, marginTop: 8 }}>{error}</div>}
++        {channel && (
++          <form onSubmit={send} style={{ display: "flex", gap: 8, marginTop: 10 }}>
++            <input className="input-field" maxLength={1000} placeholder="Write a message…" value={text}
++              onChange={e => setText(e.target.value)} />
++            <button className="btn btn-primary" type="submit" disabled={sending || !text.trim()}>Send</button>
++          </form>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/frontend/src/components/LabBooking.tsx b/frontend/src/components/LabBooking.tsx
+new file mode 100644
+index 0000000..5f6bbea
+--- /dev/null
++++ b/frontend/src/components/LabBooking.tsx
+@@ -0,0 +1,229 @@
++"use client";
++// SUST CSE Portal - Lab Room Booking (Usama - Day 7)
++// Everyone sees which lab (630 / 303 / 304) is booked when. CRs book for their
++// own batch; teachers can book for any batch. If a slot is taken, the Go API
++// answers 409 with the booking in the way, and we show who booked it.
++
++import React, { useCallback, useEffect, useState } from "react";
++import {
++  CLOSE_MIN,
++  DaySchedule,
++  LabConflictError,
++  LabPermissions,
++  OPEN_MIN,
++  addDays,
++  bdToday,
++  bookLab,
++  cancelLabBooking,
++  fetchLabDay,
++  fetchLabPermissions,
++  halfHourOptions,
++  toMin,
++} from "@/lib/crpanel";
++
++const card: React.CSSProperties = {
++  background: "#ffffff", border: "1.5px solid #e2e8f0", borderRadius: 14, padding: 18,
++  boxShadow: "0 1px 3px rgba(15,23,42,0.05)",
++};
++const label: React.CSSProperties = { fontSize: 12, fontWeight: 800, color: "#475569", margin: "10px 0 5px", display: "block" };
++
++const BATCH_COLORS: Record<string, string> = {
++  "2021": "#7c3aed", "2022": "#0891b2", "2023": "#1a5fb4", "2024": "#16a34a", "2025": "#ea580c",
++};
++
++export default function LabBooking({ userName }: { userName: string }) {
++  const [date, setDate] = useState(bdToday());
++  const [day, setDay] = useState<DaySchedule | null>(null);
++  const [perms, setPerms] = useState<LabPermissions | null>(null);
++  const [error, setError] = useState("");
++  const [flash, setFlash] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [form, setForm] = useState({ lab_id: "lab-630", start: "10:00", end: "12:00", course_code: "", purpose: "", batch: "" });
++
++  const load = useCallback((isActive: () => boolean = () => true) => {
++    return fetchLabDay(date)
++      .then(d => isActive() && setDay(d))
++      .catch(err => isActive() && setError(err instanceof Error ? err.message : "Could not load"));
++  }, [date]);
++
++  useEffect(() => {
++    let active = true;
++    void load(() => active);
++    fetchLabPermissions().then(p => {
++      if (!active) return;
++      setPerms(p);
++      setForm(f => ({ ...f, batch: f.batch || p.allowed_batches[0] || "" }));
++    });
++    return () => {
++      active = false;
++    };
++  }, [load]);
++
++  const submit = async (e: React.FormEvent) => {
++    e.preventDefault();
++    setError("");
++    if (toMin(form.end) <= toMin(form.start)) return setError("End time must be after start time.");
++    if (form.purpose.trim().length < 3) return setError("Write a short purpose, e.g. “DSA Sessional lab”.");
++    setBusy(true);
++    try {
++      const b = await bookLab({ ...form, date });
++      setFlash(`Booked ${b.lab_id.replace("lab-", "Lab ")} ${b.start}–${b.end} for CSE ${b.batch.slice(2)}.`);
++      setTimeout(() => setFlash(""), 5000);
++      setForm(f => ({ ...f, purpose: "", course_code: "" }));
++      await load();
++    } catch (err) {
++      if (err instanceof LabConflictError) {
++        setError(`⛔ ${err.message}`);
++        await load();
++      } else {
++        setError(err instanceof Error ? err.message : "Could not book");
++      }
++    } finally {
++      setBusy(false);
++    }
++  };
++
++  const cancel = async (id: string) => {
++    if (!window.confirm("Cancel this lab booking?")) return;
++    try {
++      await cancelLabBooking(id);
++      await load();
++    } catch (err) {
++      setError(err instanceof Error ? err.message : "Could not cancel");
++    }
++  };
++
++  const span = CLOSE_MIN - OPEN_MIN;
++  const hours = Array.from({ length: (CLOSE_MIN - OPEN_MIN) / 60 + 1 }, (_, i) => OPEN_MIN / 60 + i);
++
++  return (
++    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
++      <div style={{ ...card, display: "flex", justifyContent: "space-between", alignItems: "flex-end", flexWrap: "wrap", gap: 12 }}>
++        <div>
++          <h2 style={{ margin: 0, fontSize: 19, color: "#0f172a" }}>🧪 Lab Room Booking</h2>
++          <div style={{ fontSize: 13, color: "#64748b", marginTop: 4 }}>
++            Lab 630 · Lab 303 · Lab 304 — open 08:00 to 18:00. A slot taken by one CR cannot be booked by another.
++          </div>
++        </div>
++        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
++          <button className="btn" onClick={() => setDate(d => addDays(d, -1))} disabled={date <= bdToday()}>◀</button>
++          <input className="input-field" type="date" value={date} min={bdToday()} max={addDays(bdToday(), 30)}
++            onChange={e => e.target.value && setDate(e.target.value)} />
++          <button className="btn" onClick={() => setDate(d => addDays(d, 1))} disabled={date >= addDays(bdToday(), 30)}>▶</button>
++        </div>
++      </div>
++
++      {/* Timeline: one row per lab, coloured blocks = bookings */}
++      <div style={card}>
++        <div style={{ display: "flex", marginLeft: 90, position: "relative", height: 18, fontSize: 11, color: "#64748b", fontWeight: 700 }}>
++          {hours.map(h => (
++            <span key={h} style={{ position: "absolute", left: `${((h * 60 - OPEN_MIN) / span) * 100}%`, transform: "translateX(-50%)" }}>
++              {h}:00
++            </span>
++          ))}
++        </div>
++        {(day?.labs ?? []).map(lab => (
++          <div key={lab.id} style={{ display: "flex", alignItems: "center", marginTop: 8 }}>
++            <div style={{ width: 90, fontWeight: 800, fontSize: 13, color: "#0f172a" }}>{lab.name}</div>
++            <div style={{ flex: 1, position: "relative", height: 46, background: "#f1f5f9", borderRadius: 8 }}>
++              {day?.bookings.filter(b => b.lab_id === lab.id).map(b => (
++                <div key={b.id} title={`${b.start}–${b.end} · ${b.purpose} · ${b.booked_by_name}`} style={{
++                  position: "absolute", top: 3, bottom: 3, borderRadius: 7, padding: "3px 6px", overflow: "hidden",
++                  left: `${((toMin(b.start) - OPEN_MIN) / span) * 100}%`,
++                  width: `${((toMin(b.end) - toMin(b.start)) / span) * 100}%`,
++                  background: BATCH_COLORS[b.batch] ?? "#475569", color: "#fff", fontSize: 11, fontWeight: 700, lineHeight: 1.3,
++                }}>
++                  CSE {b.batch.slice(2)} · {b.start}–{b.end}
++                  <div style={{ fontWeight: 600, opacity: 0.9, whiteSpace: "nowrap" }}>{b.course_code || b.purpose}</div>
++                </div>
++              ))}
++            </div>
++          </div>
++        ))}
++        {day && (
++          <div style={{ marginTop: 12, fontSize: 12, color: "#475569", lineHeight: 1.7 }}>
++            {day.labs.map(l => (
++              <div key={l.id}>
++                <b>{l.name} free:</b> {day.free[l.id]?.length ? day.free[l.id].map(s => `${s.start}–${s.end}`).join(", ") : "fully booked"}
++              </div>
++            ))}
++          </div>
++        )}
++      </div>
++
++      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 16 }}>
++        {perms?.can_book ? (
++          <form onSubmit={submit} style={card}>
++            <h3 style={{ margin: 0, fontSize: 16, color: "#0f172a" }}>
++              Book a lab {perms.is_cr && <span style={{ fontSize: 12, color: "#1a5fb4" }}>· CR of CSE {perms.allowed_batches[0]?.slice(2)}</span>}
++            </h3>
++            <span style={label}>Lab</span>
++            <select className="input-field" value={form.lab_id} onChange={e => setForm({ ...form, lab_id: e.target.value })}>
++              {(day?.labs ?? []).map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
++            </select>
++            <div style={{ display: "flex", gap: 10 }}>
++              <div style={{ flex: 1 }}>
++                <span style={label}>From</span>
++                <select className="input-field" value={form.start} onChange={e => setForm({ ...form, start: e.target.value })}>
++                  {halfHourOptions(OPEN_MIN, CLOSE_MIN - 30).map(t => <option key={t}>{t}</option>)}
++                </select>
++              </div>
++              <div style={{ flex: 1 }}>
++                <span style={label}>To</span>
++                <select className="input-field" value={form.end} onChange={e => setForm({ ...form, end: e.target.value })}>
++                  {halfHourOptions(OPEN_MIN + 30, CLOSE_MIN).map(t => <option key={t}>{t}</option>)}
++                </select>
++              </div>
++            </div>
++            {!perms.is_cr && (
++              <>
++                <span style={label}>Batch</span>
++                <select className="input-field" value={form.batch} onChange={e => setForm({ ...form, batch: e.target.value })}>
++                  {perms.allowed_batches.map(b => <option key={b} value={b}>CSE {b.slice(2)}</option>)}
++                </select>
++              </>
++            )}
++            <span style={label}>Course code (optional)</span>
++            <input className="input-field" maxLength={30} placeholder="e.g. CSE 2258" value={form.course_code}
++              onChange={e => setForm({ ...form, course_code: e.target.value })} />
++            <span style={label}>Purpose</span>
++            <input className="input-field" maxLength={100} placeholder="e.g. DSA Sessional makeup lab" value={form.purpose}
++              onChange={e => setForm({ ...form, purpose: e.target.value })} />
++            {error && <div style={{ color: "#b91c1c", fontWeight: 700, marginTop: 10, fontSize: 13 }}>{error}</div>}
++            {flash && <div style={{ color: "#166534", fontWeight: 700, marginTop: 10, fontSize: 13 }}>{flash}</div>}
++            <button className="btn btn-primary" type="submit" disabled={busy} style={{ marginTop: 14, width: "100%" }}>
++              {busy ? "Booking…" : `Book for ${date}`}
++            </button>
++          </form>
++        ) : (
++          <div style={{ ...card, fontSize: 14, color: "#475569" }}>
++            👀 You can see the lab schedule. Only your batch&apos;s <b>CR</b> or a <b>teacher</b> can book a lab.
++            {error && <div style={{ color: "#b91c1c", fontWeight: 700, marginTop: 10 }}>{error}</div>}
++          </div>
++        )}
++
++        <div style={card}>
++          <h3 style={{ margin: "0 0 8px", fontSize: 16, color: "#0f172a" }}>Bookings on {date} ({day?.bookings.length ?? 0})</h3>
++          {day?.bookings.length === 0 && <div style={{ color: "#64748b", fontSize: 14 }}>All three labs are free all day.</div>}
++          {day?.bookings.map(b => (
++            <div key={b.id} style={{ borderTop: "1px solid #e2e8f0", padding: "9px 0", display: "flex", justifyContent: "space-between", gap: 8 }}>
++              <div>
++                <b style={{ fontSize: 13 }}>{b.lab_id.replace("lab-", "Lab ")} · {b.start}–{b.end}</b>
++                <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: BATCH_COLORS[b.batch] }}>CSE {b.batch.slice(2)}</span>
++                <div style={{ fontSize: 12, color: "#64748b" }}>
++                  {b.course_code && `${b.course_code} · `}{b.purpose} · by {b.booked_by_name}
++                  {b.booked_by_role === "teacher" ? " (Teacher)" : " (CR)"}
++                </div>
++              </div>
++              {perms?.can_book && (b.booked_by_name === userName || !perms.is_cr) && (
++                <button onClick={() => cancel(b.id)} style={{ background: "none", border: "none", color: "#b91c1c", fontWeight: 800, cursor: "pointer" }}>
++                  Cancel
++                </button>
++              )}
++            </div>
++          ))}
++        </div>
++      </div>
++    </div>
++  );
++}
+diff --git a/frontend/src/components/TeacherPanel.tsx b/frontend/src/components/TeacherPanel.tsx
+index b7207e0..d059b26 100644
+--- a/frontend/src/components/TeacherPanel.tsx
++++ b/frontend/src/components/TeacherPanel.tsx
+@@ -7,6 +7,8 @@
+ 
+ import React, { useCallback, useEffect, useMemo, useState } from "react";
+ import NoticeBoard from "@/components/NoticeBoard";
++import LabBooking from "@/components/LabBooking"; // Day 7 (Usama)
++import Discussion from "@/components/Discussion"; // Day 7 (Usama)
+ import {
+   AttendanceReport,
+   KIND_ICON,
+@@ -24,7 +26,7 @@ import {
+   todayISO,
+ } from "@/lib/classroom";
+ 
+-type TeacherTab = "attendance" | "report" | "push" | "notices";
++type TeacherTab = "attendance" | "report" | "push" | "notices" | "labs" | "chat";
+ 
+ interface Props {
+   name: string;
+@@ -80,6 +82,8 @@ export default function TeacherPanel({ name, email, designation, onLogout }: Pro
+     { id: "report", label: "Attendance Report", icon: "📊" },
+     { id: "push", label: "Push to Class", icon: "📣" },
+     { id: "notices", label: "Notice Board", icon: "📢" },
++    { id: "labs", label: "Lab Bookings", icon: "🧪" }, // Day 7 (Usama)
++    { id: "chat", label: "CR & Class Chat", icon: "💬" }, // Day 7 (Usama)
+   ];
+ 
+   return (
+@@ -130,7 +134,7 @@ export default function TeacherPanel({ name, email, designation, onLogout }: Pro
+         <main style={{ flex: 1, padding: 28, minWidth: 0 }}>
+           {homeError && <div style={{ ...card, color: "#b91c1c", fontWeight: 700 }}>{homeError}</div>}
+ 
+-          {tab !== "notices" && home && (
++          {(tab === "attendance" || tab === "report" || tab === "push") && home && (
+             <div style={{ ...card, marginBottom: 18, display: "flex", gap: 14, alignItems: "flex-end", flexWrap: "wrap" }}>
+               <div style={{ flex: 1, minWidth: 260 }}>
+                 <span style={label}>Course &amp; batch</span>
+@@ -166,6 +170,8 @@ export default function TeacherPanel({ name, email, designation, onLogout }: Pro
+             <PushToClass key={offering.id} offering={offering} kinds={home.post_kinds} />
+           )}
+           {tab === "notices" && <NoticeBoard regNo="" role="teacher" batchLabel="All batches" />}
++          {tab === "labs" && <LabBooking userName={name} />}
++          {tab === "chat" && <Discussion userName={name} isTeacher />}
+         </main>
+       </div>
+     </div>
+diff --git a/frontend/src/lib/crpanel.ts b/frontend/src/lib/crpanel.ts
+new file mode 100644
+index 0000000..0cd778a
+--- /dev/null
++++ b/frontend/src/lib/crpanel.ts
+@@ -0,0 +1,155 @@
++// SUST CSE Portal - CR Panel API client: lab booking + discussion (Usama - Day 7)
++import { API_BASE, ApiError, authFetch } from "@/lib/api";
++
++export interface Lab {
++  id: string;
++  name: string;
++}
++
++export interface LabBooking {
++  id: string;
++  lab_id: string;
++  date: string;
++  start: string;
++  end: string;
++  batch: string;
++  course_code: string;
++  purpose: string;
++  booked_by_name: string;
++  booked_by_reg: string;
++  booked_by_role: string;
++  created_at: string;
++}
++
++export interface DaySchedule {
++  date: string;
++  labs: Lab[];
++  bookings: LabBooking[];
++  free: Record<string, { start: string; end: string }[]>;
++}
++
++export interface LabPermissions {
++  can_book: boolean;
++  is_cr: boolean;
++  allowed_batches: string[];
++}
++
++export interface Channel {
++  id: string;
++  name: string;
++  description: string;
++}
++
++export interface ChatMessage {
++  id: string;
++  channel_id: string;
++  body: string;
++  author_name: string;
++  author_role: string;
++  author_reg: string;
++  is_cr: boolean;
++  created_at: string;
++}
++
++// LabConflictError carries the booking that already holds the slot (HTTP 409).
++export class LabConflictError extends ApiError {
++  booking: LabBooking | null;
++  constructor(message: string, booking: LabBooking | null) {
++    super(409, message);
++    this.booking = booking;
++  }
++}
++
++async function readJson<T>(res: Response, fallback: string): Promise<T> {
++  const json = await res.json().catch(() => null);
++  if (res.status === 409) {
++    throw new LabConflictError(json?.message || "That slot is already booked", json?.errors ?? null);
++  }
++  if (!res.ok || !json?.success) {
++    throw new ApiError(res.status, json?.message || fallback);
++  }
++  return json.data as T;
++}
++
++const enc = encodeURIComponent;
++
++export async function fetchLabDay(date: string): Promise<DaySchedule> {
++  return readJson(await authFetch(`${API_BASE}/labs?date=${enc(date)}`), "Could not load the lab schedule");
++}
++
++export async function fetchLabPermissions(): Promise<LabPermissions> {
++  try {
++    return await readJson(await authFetch(`${API_BASE}/labs/permissions`), "Could not load permissions");
++  } catch {
++    return { can_book: false, is_cr: false, allowed_batches: [] };
++  }
++}
++
++export async function bookLab(input: {
++  lab_id: string;
++  date: string;
++  start: string;
++  end: string;
++  course_code: string;
++  purpose: string;
++  batch: string;
++}): Promise<LabBooking> {
++  const res = await authFetch(`${API_BASE}/labs/bookings`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(input),
++  });
++  return readJson(res, "Could not book the lab");
++}
++
++export async function cancelLabBooking(id: string): Promise<void> {
++  await readJson(await authFetch(`${API_BASE}/labs/bookings/${enc(id)}`, { method: "DELETE" }), "Could not cancel");
++}
++
++export async function fetchChannels(): Promise<{ channels: Channel[]; is_cr: boolean }> {
++  return readJson(await authFetch(`${API_BASE}/discussion/channels`), "Could not load channels");
++}
++
++export async function fetchMessages(channel: string): Promise<ChatMessage[]> {
++  return readJson(await authFetch(`${API_BASE}/discussion/channels/${enc(channel)}/messages`), "Could not load messages");
++}
++
++export async function sendMessage(channel: string, body: string): Promise<ChatMessage> {
++  const res = await authFetch(`${API_BASE}/discussion/channels/${enc(channel)}/messages`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ body }),
++  });
++  return readJson(res, "Could not send the message");
++}
++
++export async function deleteMessage(id: string): Promise<void> {
++  await readJson(await authFetch(`${API_BASE}/discussion/messages/${enc(id)}`, { method: "DELETE" }), "Could not delete");
++}
++
++// Lab hours shown on the timeline (same as the Go backend: 08:00 - 18:00)
++export const OPEN_MIN = 8 * 60;
++export const CLOSE_MIN = 18 * 60;
++
++export function toMin(hhmm: string): number {
++  const [h, m] = hhmm.split(":").map(Number);
++  return h * 60 + m;
++}
++
++export function halfHourOptions(from = OPEN_MIN, to = CLOSE_MIN): string[] {
++  const out: string[] = [];
++  for (let m = from; m <= to; m += 30) {
++    out.push(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
++  }
++  return out;
++}
++
++export function bdToday(): string {
++  return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
++}
++
++export function addDays(iso: string, n: number): string {
++  const d = new Date(iso + "T00:00:00Z");
++  d.setUTCDate(d.getUTCDate() + n);
++  return d.toISOString().slice(0, 10);
++}
+-- 
+2.54.0 (Apple Git-157)
+
